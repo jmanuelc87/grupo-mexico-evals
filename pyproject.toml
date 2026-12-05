@@ -5,6 +5,7 @@ description = "Add your description here"
 readme = "README.md"
 requires-python = ">=3.13,<3.14"
 dependencies = [
+    "chonkie[all]>=1.7.0",
     "chromadb>=1.5.9",
     "claude-agent-sdk>=0.2.165",
     "deepeval>=2.9.3",

@@ -222,6 +222,7 @@ __marimo__/
 # Custom
 data/processed
 data/raw
+data/tests
 .deepeval
 .pytest_cache
 .vector_db
