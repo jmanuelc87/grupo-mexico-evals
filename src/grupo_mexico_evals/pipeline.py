@@ -12,14 +12,16 @@ import re
 import unicodedata
 import sys
 import warnings
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TypeVar
 
 import easyocr
 import numpy as np
 import pypdfium2 as pdfium
 import torch
+from dotenv import load_dotenv
 from claude_agent_sdk import (
     AssistantMessage,
     ClaudeAgentOptions,
@@ -32,6 +34,8 @@ from tqdm import tqdm
 from transformers import AutoImageProcessor
 from transformers.utils import logging as hf_logging
 from transformers.models.detr import DetrForSegmentation
+
+T = TypeVar("T")
 
 LAYOUT_MODEL = "cmarkea/detr-layout-detection"
 DEFAULT_THRESHOLD = 0.4
@@ -47,6 +51,9 @@ MIN_RENDER_SCALE = MIN_DPI / 72  # PDF points are 72 per inch
 RENDER_SCALE = MIN_RENDER_SCALE
 TABLE_CHUNK_ROWS = 10  # max data rows per table chunk; each chunk repeats the header
 TEST_PAGES = 10  # pages processed by --test
+DEFAULT_BATCH_SIZE = 1  # pages per layout-detection forward pass; the DETR mask head scales with batch size, so raise with care on GPUs
+OCR_BATCH_SIZE = 8  # text segments per EasyOCR recognition batch
+VISION_CONCURRENCY = 4  # Claude vision requests in flight at once
 OCR_LANGUAGES = ["es", "en"]
 VISION_MODEL = "claude-haiku-5-5"
 # Layout classes whose content is plain text, handled by OCR.
@@ -115,6 +122,15 @@ def split_pages(pdf_path: Path, scale: float = RENDER_SCALE) -> Iterator[Page]:
             yield Page(source=pdf_path, number=index + 1, image=image)
     finally:
         pdf.close()
+
+
+def batched(items: Iterable[T], size: int) -> Iterator[list[T]]:
+    """Group an iterable into lists of at most ``size`` items, preserving order."""
+    if size < 1:
+        raise ValueError("batch size must be at least 1")
+    iterator = iter(items)
+    while chunk := list(itertools.islice(iterator, size)):
+        yield chunk
 
 
 def count_pages(pdfs: list[Path]) -> int:
@@ -218,20 +234,44 @@ class LayoutDetector:
     ) -> None:
         self.threshold = threshold
         self.device = device or pick_device()
+        # fp16 on CUDA halves activation memory; CPU and MPS stay in fp32.
+        self.dtype = torch.float16 if self.device == "cuda" else torch.float32
         self.processor = AutoImageProcessor.from_pretrained(model_name)
-        self.model = DetrForSegmentation.from_pretrained(model_name).to(self.device).eval()
-        self.id2label: dict[int, str] = self.model.config.id2label
+        # The checkpoint is a DetrForSegmentation. Only its detection heads are used
+        # here, so keep the inner DetrForObjectDetection and drop the mask head, which
+        # is the memory-heavy part and whose output is never read.
+        segmentation = DetrForSegmentation.from_pretrained(model_name)
+        self.detector = segmentation.detr.to(self.device, dtype=self.dtype).eval()
+        self.id2label: dict[int, str] = self.detector.config.id2label
 
     @torch.inference_mode()
-    def detect(self, page: Page) -> PageLayout:
-        image = page.image
-        inputs = self.processor(image, return_tensors="pt").to(self.device)
-        output = self.model(**inputs)
+    def detect_batch(self, pages: list[Page]) -> list[PageLayout]:
+        """Detect layout on several pages with one model forward pass."""
+        if not pages:
+            return []
+        images = [page.image for page in pages]
+        inputs = self.processor(images, return_tensors="pt")
+        output = self.detector(
+            pixel_values=inputs["pixel_values"].to(self.device, dtype=self.dtype),
+            pixel_mask=inputs["pixel_mask"].to(self.device),
+        )
+        output.logits = output.logits.float()
+        output.pred_boxes = output.pred_boxes.float()
         results = self.processor.post_process_object_detection(
             output,
             threshold=self.threshold,
-            target_sizes=[image.size[::-1]],
-        )[0]
+            target_sizes=[image.size[::-1] for image in images],
+        )
+        return [
+            self._to_layout(page, result) for page, result in zip(pages, results, strict=True)
+        ]
+
+    def detect(self, page: Page) -> PageLayout:
+        return self.detect_batch([page])[0]
+
+    def _to_layout(self, page: Page, result: dict) -> PageLayout:
+        """Filter, dedupe and grid-assign the raw detections of one page."""
+        width, height = page.image.size
         boxes = [
             LayoutBox(
                 label=self.id2label[int(label)],
@@ -239,12 +279,12 @@ class LayoutDetector:
                 bbox=tuple(float(v) for v in box),  # type: ignore[arg-type]
             )
             for score, label, box in zip(
-                results["scores"], results["labels"], results["boxes"]
+                result["scores"], result["labels"], result["boxes"]
             )
         ]
         kept = [box for box in boxes if box.score >= min_score_for(box.label)]
         kept = dedupe_boxes(kept)
-        assign_grid_ids(kept, image.size[0], image.size[1])
+        assign_grid_ids(kept, width, height)
         kept_ids = {id(box) for box in kept}
         discarded = [box for box in boxes if id(box) not in kept_ids]
         return PageLayout(page=page, boxes=kept, discarded=discarded)
@@ -279,7 +319,9 @@ class TextOCR:
 
     def read(self, image: Image.Image) -> str:
         # paragraph=True merges lines into blocks in reading order
-        lines = self.reader.readtext(np.asarray(image), detail=0, paragraph=True)
+        lines = self.reader.readtext(
+            np.asarray(image), detail=0, paragraph=True, batch_size=OCR_BATCH_SIZE
+        )
         return "\n".join(lines)
 
     def run(self, layout: PageLayout) -> PageLayout:
@@ -293,7 +335,10 @@ class TextOCR:
 class VisionExtractor:
     """Step 4b: Table / Picture / Formula extraction with Claude (Agent SDK)."""
 
-    def __init__(self, model: str = VISION_MODEL) -> None:
+    def __init__(self, model: str = VISION_MODEL, concurrency: int = VISION_CONCURRENCY) -> None:
+        if concurrency < 1:
+            raise ValueError("concurrency must be at least 1")
+        self.concurrency = concurrency
         self.options = ClaudeAgentOptions(
             model=model,
             system_prompt=VISION_SYSTEM_PROMPT,
@@ -330,15 +375,31 @@ class VisionExtractor:
                 parts.extend(b.text for b in message.content if isinstance(b, TextBlock))
         return "".join(parts).strip()
 
-    async def _run(self, layout: PageLayout) -> None:
-        for box in layout.boxes:
-            if box.label in VISION_PROMPTS:
+    async def _run(self, layouts: list[PageLayout]) -> None:
+        # Every vision region across the batch, with at most `concurrency` in flight.
+        limit = asyncio.Semaphore(self.concurrency)
+
+        async def extract_one(layout: PageLayout, box: LayoutBox) -> None:
+            async with limit:
                 box.text = await self._extract(crop_region(layout.page, box), box.label)
+
+        await asyncio.gather(
+            *(
+                extract_one(layout, box)
+                for layout in layouts
+                for box in layout.boxes
+                if box.label in VISION_PROMPTS
+            )
+        )
+
+    def run_batch(self, layouts: list[PageLayout]) -> list[PageLayout]:
+        """Extract every Table / Picture / Formula region of the batch, in place."""
+        asyncio.run(self._run(layouts))
+        return layouts
 
     def run(self, layout: PageLayout) -> PageLayout:
         """Extract every Table / Picture / Formula region of the page, in place."""
-        asyncio.run(self._run(layout))
-        return layout
+        return self.run_batch([layout])[0]
 
 
 class TableSplitter:
@@ -362,8 +423,13 @@ def run(
     scale: float = RENDER_SCALE,
     table_rows: int = TABLE_CHUNK_ROWS,
     max_pages: int | None = None,
+    batch_size: int = DEFAULT_BATCH_SIZE,
 ) -> Iterator[PageLayout]:
     """Run the pipeline over each PDF in ``pdfs``.
+
+    Pages are processed in batches of ``batch_size``: layout detection runs one
+    model forward pass per batch, and vision calls for the whole batch run
+    concurrently. Results are still yielded one page at a time, in order.
 
     If ``output_dir`` is set, each page is also written there as
     ``<pdf-stem>_p<page>.md``, with the extracted regions in reading order.
@@ -375,10 +441,17 @@ def run(
     tables = TableSplitter(rows=table_rows)
     if output_dir is not None:
         output_dir.mkdir(parents=True, exist_ok=True)
-    for pdf_path in pdfs:
-        for page in itertools.islice(split_pages(pdf_path, scale=scale), max_pages):
-            layout = ocr.run(detector.detect(page))
-            layout = tables.run(vision.run(layout))
+    pages = (
+        page
+        for pdf_path in pdfs
+        for page in itertools.islice(split_pages(pdf_path, scale=scale), max_pages)
+    )
+    for batch in batched(pages, batch_size):
+        layouts = detector.detect_batch(batch)
+        layouts = [ocr.run(layout) for layout in layouts]
+        layouts = vision.run_batch(layouts)
+        for layout in layouts:
+            layout = tables.run(layout)
             if output_dir is not None:
                 write_markdown(layout, output_dir)
                 draw_layout(layout, output_dir)
@@ -581,6 +654,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="max data rows per table chunk, header repeated (default: %(default)s)",
     )
     parser.add_argument(
+        "-b",
+        "--batch-size",
+        type=int,
+        default=DEFAULT_BATCH_SIZE,
+        help="pages per layout-detection batch (default: %(default)s)",
+    )
+    parser.add_argument(
         "--test",
         action="store_true",
         help=f"test run: only the first {TEST_PAGES} pages of the file given with -f",
@@ -590,6 +670,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--test requires -f/--file")
     if args.scale < MIN_RENDER_SCALE:
         parser.error(f"--scale must be at least {MIN_RENDER_SCALE:.2f} ({MIN_DPI} dpi)")
+    if args.batch_size < 1:
+        parser.error("--batch-size must be at least 1")
     return args
 
 
@@ -608,6 +690,7 @@ def configure_logging() -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    load_dotenv()  # read API keys (e.g. ANTHROPIC_API_KEY) from .env into the environment
     configure_logging()
     args = parse_args(argv)
     if args.file is not None:
@@ -628,6 +711,7 @@ def main(argv: list[str] | None = None) -> int:
         scale=args.scale,
         table_rows=args.table_rows,
         max_pages=max_pages,
+        batch_size=args.batch_size,
     )
     total = count_pages(pdfs) if max_pages is None else min(count_pages(pdfs), max_pages)
     with tqdm(total=total, desc="Pages", unit="page", file=sys.stdout) as progress:
