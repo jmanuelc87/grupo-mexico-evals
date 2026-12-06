@@ -39,8 +39,8 @@ SUPPORTED_EXTENSIONS = (".txt",)
 DEFAULT_MODEL_ENV = "RAG_MODEL"
 
 SYSTEM_PROMPT = (
-    "You answer questions about Grupo Mexico, using the search_documents tool to look up its reports "
-    "(financial statements, sustainability reports, code of conduct, and a comparison with BHP). "
+    "You answer questions using the search_documents tool to look up reports "
+    "(financial statements, sustainability reports, code of conduct, and a comparisons). "
     "Base every answer on what the tool returns, and cite the sources you used as [source p.N]. "
     "The documents are a mix of Spanish and English, and a query in one language does not retrieve "
     "passages written in the other, so search in both languages and rephrase when results are off-target. "
@@ -60,36 +60,41 @@ class Provider:
 # Image, audio, embedding and deprecated models are left out. Any ID is accepted; this is for reference.
 OPENAI_CHAT_MODELS = (
     # Flagship
-    "gpt-6-astra",  # most capable, for the most demanding work
-    "gpt-6.1-sol",  # near-Astra performance at lower cost
-    "gpt-6-luna",  # most efficient, for high-volume tasks
-    # General purpose
-    "gpt-6-sol",
-    "gpt-5.6-sol",
-    "gpt-5.6-terra",
-    "gpt-5.6-luna",
-    "gpt-5.5",
-    "gpt-5.5-pro",
-    "gpt-5.4",
-    "gpt-5.4-pro",
-    "gpt-5.4-mini",
+    "gpt-6.2-astra",
+    "gpt-6.2-sol",
+    "gpt-6.1-terra",
+    "gpt-6-luna",
+    # "gpt-6-astra",  # most capable, for the most demanding work
+    # "gpt-6.1-sol",  # near-Astra performance at lower cost
+    # "gpt-6-luna",  # most efficient, for high-volume tasks
+    # # General purpose
+    # "gpt-6-sol",
+    # "gpt-5.6-sol",
+    # "gpt-5.6-terra",
+    # "gpt-5.6-luna",
+    # "gpt-5.5",
+    # "gpt-5.5-pro",
+    # "gpt-5.4",
+    # "gpt-5.4-pro",
+    # "gpt-5.4-mini",
 )
 
 # Active Claude models. Any ID is accepted; this is for reference.
 CLAUDE_MODELS = (
-    "claude-fable-5-1",  # 1M context, 128K output
+    "claude-fable-5-2",
+    # "claude-fable-5-1",  # 1M context, 128K output
     "claude-opus-5-5",  # 1M context, 128K output
     "claude-sonnet-5-5",  # 1M context, 128K output
     "claude-haiku-5-5",
-    "claude-opus-5",
-    "claude-opus-4-8",
-    "claude-opus-4-7",
-    "claude-sonnet-4-6",
-    "claude-opus-4-6",
-    "claude-opus-4-5-20251101",
-    "claude-haiku-4-5-20251001",  # 200K context, 64K output
-    "claude-sonnet-4-5-20250929",
-    "claude-opus-4-1-20250805",
+    # "claude-opus-5",
+    # "claude-opus-4-8",
+    # "claude-opus-4-7",
+    # "claude-sonnet-4-6",
+    # "claude-opus-4-6",
+    # "claude-opus-4-5-20251101",
+    # "claude-haiku-4-5-20251001",  # 200K context, 64K output
+    # "claude-sonnet-4-5-20250929",
+    # "claude-opus-4-1-20250805",
 )
 
 # Current Gemini text-output models, from https://ai.google.dev/gemini-api/docs/models.
@@ -97,14 +102,16 @@ CLAUDE_MODELS = (
 # Any ID is accepted; this is for reference.
 GEMINI_MODELS = (
     # Stable
-    "gemini-4-argon",
-    "gemini-3.8-flash",  # most capable Flash, for long-running coding and agents
-    "gemini-3.6-flash",
-    "gemini-3.5-flash-lite",  # fastest, most cost-effective 3.5 model
-    "gemini-3.1-flash-lite",
-    # Preview
-    "gemini-3.1-pro-preview",  # advanced reasoning and agentic coding
-    "gemini-3-flash-preview",
+    "gemini-4-carbon",
+    "gemini-4-neon",
+    "gemini-4-hydrogen",
+    # "gemini-3.8-flash",  # most capable Flash, for long-running coding and agents
+    # "gemini-3.6-flash",
+    # "gemini-3.5-flash-lite",  # fastest, most cost-effective 3.5 model
+    # "gemini-3.1-flash-lite",
+    # # Preview
+    # "gemini-3.1-pro-preview",  # advanced reasoning and agentic coding
+    # "gemini-3-flash-preview",
 )
 
 PROVIDERS: dict[str, Provider] = {

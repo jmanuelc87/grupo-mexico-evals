@@ -37,14 +37,14 @@ from grupo_mexico_evals.agent import (
     build_vector_store,
 )
 from grupo_mexico_evals.report import RESULTS_DIR, convert, latest_run
+from grupo_mexico_evals.judge import OpenAIJudge
 from grupo_mexico_evals.rubrics import RUBRICS, parse_rubric
 
 GOLDENS = Path("data/usable/rh_goldens.csv")
 DOCS_DIR = Path("docs")  # where the HTML reports are written
 NUM_QUESTIONS = 7  # per model
-JUDGE_MODEL = os.environ.get(
-    "EVAL_JUDGE_MODEL", "gpt-4.1"
-)  # fixed, so scores are comparable across models
+# fixed, so scores are comparable across models. OpenAIJudge bypasses deepeval's GPT whitelist.
+JUDGE_MODEL = OpenAIJudge(os.environ.get("EVAL_JUDGE_MODEL", "gpt-6-luna"))
 FAITHFULNESS_THRESHOLD = 0.8
 RELEVANCY_THRESHOLD = 0.8
 HALLUCINATION_THRESHOLD = 0.2  # a maximum: lower is better, unlike the other two

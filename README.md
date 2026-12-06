@@ -99,7 +99,7 @@ Each test case runs the agent on one question, then scores the answer with:
 | Hallucination | ≤ 0.2 | answer vs. the golden context; lower is better |
 | GEval × 9 | ≥ 0.5 | Spanish rubrics in `rubrics.py`: relevancia, precision, completitud, claridad, razonamiento_logico, contextualizacion, accionabilidad, estructura, profundidad_analitica |
 
-The judge is `gpt-4.1` (`EVAL_JUDGE_MODEL` overrides it), for every model, so scores are comparable. Each test case makes one agent run plus 12 judge calls (3 metrics and 9 GEval), so the full eval is expensive.
+The judge is `gpt-6-luna` through `OpenAIJudge` (`EVAL_JUDGE_MODEL` overrides it), for every model, so scores are comparable. Each test case makes one agent run plus 12 judge calls (3 metrics and 9 GEval), so the full eval is expensive.
 
 Evals are skipped by default (`addopts = "-m 'not eval'"` in `pyproject.toml`). Run them with the `eval` marker:
 

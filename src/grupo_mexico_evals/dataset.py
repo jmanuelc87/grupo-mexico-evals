@@ -24,7 +24,7 @@ def random_evolution_weights(rng: np.random.Generator) -> dict[Evolution, float]
 
 rng = np.random.default_rng()
 synthesizer = Synthesizer(
-    model="gpt-4.1",
+    model="gpt-6-luna",
     filtration_config=FiltrationConfig(
         synthetic_input_quality_threshold=0.6,
         max_quality_retries=3,
