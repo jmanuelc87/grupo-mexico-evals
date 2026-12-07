@@ -88,6 +88,12 @@ def _money(value) -> str:
     return "–" if value is None else f"${value:.4f}"
 
 
+def _total_cost(cases: list[dict]) -> float | None:
+    """Sum of the cases' judge costs, or None when no case has a cost."""
+    costs = [c["evaluationCost"] for c in cases if c.get("evaluationCost") is not None]
+    return sum(costs) if costs else None
+
+
 def _summary_table(cases: list[dict]) -> str:
     """One row per model: pass rate, avg time, judge cost and mean score for each metric."""
     by_model: dict[str, list[dict]] = defaultdict(list)
@@ -168,7 +174,7 @@ def render(run: dict, source_name: str) -> str:
         f"test file: {html.escape(run.get('testFile') or '')} · "
         f"{passed}/{len(cases)} test cases passed · "
         f"run duration {run.get('runDuration', 0):.1f}s · "
-        f"evaluation cost ${run.get('evaluationCost') or 0:.4f}</p>"
+        f"judge cost {_money(run.get('evaluationCost'))}</p>"
         "<h2>Summary by model</h2>"
         f"{_summary_table(cases)}"
         "<h2>Test cases</h2>"
@@ -181,9 +187,21 @@ def render(run: dict, source_name: str) -> str:
     )
 
 
-def convert(run_file: Path, output: Path | None = None) -> Path:
-    """Write the HTML report for ``run_file`` next to it (``<run_file>.html``) unless ``output`` is given."""
+def convert(
+    run_file: Path,
+    output: Path | None = None,
+    judge_costs: dict[tuple[str, str], float | None] | None = None,
+) -> Path:
+    """Write the HTML report for ``run_file`` next to it (``<run_file>.html``) unless ``output`` is given.
+
+    ``judge_costs`` maps ``(<provider>:<model>, question)`` to the judge's USD cost for that test.
+    It fills in a case's cost where deepeval reported none.
+    """
     run = json.loads(run_file.read_text(encoding="utf-8"))
+    for case in run.get("testCases") or []:
+        if case.get("evaluationCost") is None and judge_costs:
+            case["evaluationCost"] = judge_costs.get(split_case(case))
+    run["evaluationCost"] = _total_cost(run.get("testCases") or [])
     output = output or run_file.with_name(run_file.name + ".html")
     output.write_text(render(run, run_file.name), encoding="utf-8")
     return output

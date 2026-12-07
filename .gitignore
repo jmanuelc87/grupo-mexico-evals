@@ -227,3 +227,5 @@ data/tests
 .pytest_cache
 .vector_db
 .claude
+# Per-family working directories of the RAG benchmark (symlinks to the shared project files)
+.benchmark_runs/

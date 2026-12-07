@@ -42,9 +42,14 @@ from grupo_mexico_evals.rubrics import RUBRICS, parse_rubric
 
 GOLDENS = Path("data/usable/rh_goldens.csv")
 DOCS_DIR = Path("docs")  # where the HTML reports are written
-NUM_QUESTIONS = 7  # per model
+NUM_QUESTIONS = 75  # per model
+# Seed for picking the questions. Each family runs in its own process, so every family
+# must draw the same questions from this fixed seed.
+QUESTION_SEED = 42
 # fixed, so scores are comparable across models. OpenAIJudge bypasses deepeval's GPT whitelist.
 JUDGE_MODEL = OpenAIJudge(os.environ.get("EVAL_JUDGE_MODEL", "gpt-6-luna"))
+# (<provider>:<model>, question) -> judge USD cost of that test, None without the judge prices
+JUDGE_COSTS: dict[tuple[str, str], float | None] = {}
 FAITHFULNESS_THRESHOLD = 0.8
 RELEVANCY_THRESHOLD = 0.8
 HALLUCINATION_THRESHOLD = 0.2  # a maximum: lower is better, unlike the other two
@@ -144,7 +149,8 @@ def load_questions(
             (row["input"], row["expected_output"], row["context"])
             for row in csv.DictReader(file)
         ]
-    indexes = np.random.choice(len(rows), size=limit, replace=False)
+    rng = np.random.default_rng(QUESTION_SEED)
+    indexes = rng.choice(len(rows), size=limit, replace=False)
     return [rows[i] for i in indexes]
 
 
@@ -177,15 +183,19 @@ def test_rag_quality(agents, model, question, expected_output, golden_context):
         retrieval_context=contexts,  # what the agent actually retrieved
         context=[golden_context],  # ground truth from the goldens, used by HallucinationMetric
     )
-    assert_test(
-        test_case,
-        [
-            FaithfulnessMetric(threshold=FAITHFULNESS_THRESHOLD, model=JUDGE_MODEL),
-            AnswerRelevancyMetric(threshold=RELEVANCY_THRESHOLD, model=JUDGE_MODEL),
-            HallucinationMetric(threshold=HALLUCINATION_THRESHOLD, model=JUDGE_MODEL),
-            *geval_metrics(),
-        ],
-    )
+    start = JUDGE_MODEL.usage()  # the judge runs one test at a time, so its delta is this test's
+    try:
+        assert_test(
+            test_case,
+            [
+                FaithfulnessMetric(threshold=FAITHFULNESS_THRESHOLD, model=JUDGE_MODEL),
+                AnswerRelevancyMetric(threshold=RELEVANCY_THRESHOLD, model=JUDGE_MODEL),
+                HallucinationMetric(threshold=HALLUCINATION_THRESHOLD, model=JUDGE_MODEL),
+                *geval_metrics(),
+            ],
+        )
+    finally:  # also for failed tests, which still cost judge calls
+        JUDGE_COSTS[(model, question)] = JUDGE_MODEL.spent_since(start)
 
 
 def write_html_report(started: float) -> None:
@@ -202,8 +212,10 @@ def write_html_report(started: float) -> None:
         return  # nothing saved, e.g. plain pytest without DEEPEVAL_RESULTS_FOLDER
     if run_file.stat().st_mtime < started:
         return
-    DOCS_DIR.mkdir(exist_ok=True)
-    output = convert(run_file, DOCS_DIR / (run_file.name + ".html"))
+    # one report folder per family when running in parallel; the all-families run keeps docs/
+    docs_dir = DOCS_DIR if FAMILY == "all" else DOCS_DIR / FAMILY
+    docs_dir.mkdir(parents=True, exist_ok=True)
+    output = convert(run_file, docs_dir / (run_file.name + ".html"), JUDGE_COSTS)
     print(f"\nHTML report: {output}")
 
 
