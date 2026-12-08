@@ -18,7 +18,20 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import unquote, urldefrag, urljoin, urlparse
 from urllib.request import Request, urlopen
 
-USER_AGENT = "Mozilla/5.0 (compatible; pdf-downloader/1.0)"
+BROWSER_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,application/pdf,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9,es;q=0.8",
+    "Upgrade-Insecure-Requests": "1",
+    "Sec-Fetch-Dest": "document",
+    "Sec-Fetch-Mode": "navigate",
+    "Sec-Fetch-Site": "none",
+    "Sec-Fetch-User": "?1",
+}
 SKIP_EXTENSIONS = (
     ".jpg", ".jpeg", ".png", ".gif", ".svg", ".webp", ".ico", ".css", ".js",
     ".zip", ".rar", ".mp4", ".mp3", ".avi", ".mov", ".doc", ".docx", ".xls",
@@ -39,8 +52,12 @@ class LinkParser(HTMLParser):
                 self.links.add(value.strip())
 
 
-def fetch(url: str, timeout: int) -> tuple[bytes, str]:
-    req = Request(url, headers={"User-Agent": USER_AGENT})
+def fetch(url: str, timeout: int, referer: str | None = None) -> tuple[bytes, str]:
+    headers = dict(BROWSER_HEADERS)
+    if referer:
+        headers["Referer"] = referer
+        headers["Sec-Fetch-Site"] = "same-origin"
+    req = Request(url, headers=headers)
     with urlopen(req, timeout=timeout) as resp:
         return resp.read(), resp.headers.get("Content-Type", "").lower()
 
