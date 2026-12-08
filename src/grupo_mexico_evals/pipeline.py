@@ -13,9 +13,16 @@ import unicodedata
 import sys
 import warnings
 from collections.abc import Iterable, Iterator
+from concurrent.futures import Executor
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import TypeVar
+
+try:  # Python 3.14+: sub-interpreters, no GIL sharing between workers
+    from concurrent.futures import InterpreterPoolExecutor as PoolExecutor
+except ImportError:  # Python 3.13: separate processes
+    from concurrent.futures import ProcessPoolExecutor as PoolExecutor
 
 import easyocr
 import numpy as np
@@ -49,7 +56,7 @@ IOU_THRESHOLD = 0.4  # boxes overlapping more than this are duplicates, within o
 MIN_DPI = 300
 MIN_RENDER_SCALE = MIN_DPI / 72  # PDF points are 72 per inch
 RENDER_SCALE = MIN_RENDER_SCALE
-TABLE_CHUNK_ROWS = 10  # max data rows per table chunk; each chunk repeats the header
+TABLE_CHUNK_ROWS = 20  # max data rows per table chunk; each chunk repeats the header
 TEST_PAGES = 10  # pages processed by --test
 DEFAULT_BATCH_SIZE = 1  # pages per layout-detection forward pass; the DETR mask head scales with batch size, so raise with care on GPUs
 OCR_BATCH_SIZE = 8  # text segments per EasyOCR recognition batch
@@ -416,6 +423,79 @@ class TableSplitter:
         return layout
 
 
+@dataclass
+class Stages:
+    """The models and steps one worker needs to process pages."""
+
+    detector: LayoutDetector
+    ocr: TextOCR
+    vision: VisionExtractor
+    tables: TableSplitter
+
+
+def build_stages(threshold: float, table_rows: int) -> Stages:
+    return Stages(
+        detector=LayoutDetector(threshold=threshold),
+        ocr=TextOCR(),
+        vision=VisionExtractor(),
+        tables=TableSplitter(rows=table_rows),
+    )
+
+
+def pages_of(pdf_path: Path, scale: float, max_pages: int | None) -> Iterator[Page]:
+    return itertools.islice(split_pages(pdf_path, scale=scale), max_pages)
+
+
+def process_pages(
+    pages: Iterable[Page],
+    stages: Stages,
+    batch_size: int,
+    output_dir: Path | None,
+) -> Iterator[PageLayout]:
+    """Run layout, OCR, vision and table steps over ``pages`` in batches, yielding in order."""
+    for batch in batched(pages, batch_size):
+        layouts = stages.detector.detect_batch(batch)
+        layouts = [stages.ocr.run(layout) for layout in layouts]
+        layouts = stages.vision.run_batch(layouts)
+        for layout in layouts:
+            layout = stages.tables.run(layout)
+            if output_dir is not None:
+                write_markdown(layout, output_dir)
+                draw_layout(layout, output_dir)
+            yield layout
+
+
+# Set once per worker by _init_worker, so models load once per worker, not once per PDF.
+_worker_stages: Stages | None = None
+
+
+def _init_worker(threshold: float, table_rows: int) -> None:
+    global _worker_stages
+    _worker_stages = build_stages(threshold, table_rows)
+
+
+def _process_pdf(
+    pdf_path: Path,
+    scale: float,
+    max_pages: int | None,
+    batch_size: int,
+    output_dir: Path | None,
+) -> list[PageLayout]:
+    if _worker_stages is None:
+        raise RuntimeError("worker was not initialised")
+    return list(
+        process_pages(pages_of(pdf_path, scale, max_pages), _worker_stages, batch_size, output_dir)
+    )
+
+
+def make_pool(workers: int, threshold: float, table_rows: int) -> Executor:
+    return PoolExecutor(
+        max_workers=workers,
+        initializer=_init_worker,
+        initargs=(threshold, table_rows),
+    )
+
+
 def run(
     pdfs: list[Path],
     output_dir: Path | None = None,
@@ -424,6 +504,7 @@ def run(
     table_rows: int = TABLE_CHUNK_ROWS,
     max_pages: int | None = None,
     batch_size: int = DEFAULT_BATCH_SIZE,
+    workers: int = 1,
 ) -> Iterator[PageLayout]:
     """Run the pipeline over each PDF in ``pdfs``.
 
@@ -431,31 +512,34 @@ def run(
     model forward pass per batch, and vision calls for the whole batch run
     concurrently. Results are still yielded one page at a time, in order.
 
+    If ``workers`` is greater than 1, whole PDFs are processed in parallel, one per
+    worker, each worker loading its own models. The pool is an InterpreterPoolExecutor
+    when available (Python 3.14+), otherwise a ProcessPoolExecutor.
+
     If ``output_dir`` is set, each page is also written there as
     ``<pdf-stem>_p<page>.md``, with the extracted regions in reading order.
     If ``max_pages`` is set, only the first that many pages of each PDF are processed.
     """
-    detector = LayoutDetector(threshold=threshold)
-    ocr = TextOCR()
-    vision = VisionExtractor()
-    tables = TableSplitter(rows=table_rows)
     if output_dir is not None:
         output_dir.mkdir(parents=True, exist_ok=True)
-    pages = (
-        page
-        for pdf_path in pdfs
-        for page in itertools.islice(split_pages(pdf_path, scale=scale), max_pages)
+
+    if workers <= 1:
+        stages = build_stages(threshold, table_rows)
+        pages = (page for pdf_path in pdfs for page in pages_of(pdf_path, scale, max_pages))
+        yield from process_pages(pages, stages, batch_size, output_dir)
+        return
+
+    task = partial(
+        _process_pdf,
+        scale=scale,
+        max_pages=max_pages,
+        batch_size=batch_size,
+        output_dir=output_dir,
     )
-    for batch in batched(pages, batch_size):
-        layouts = detector.detect_batch(batch)
-        layouts = [ocr.run(layout) for layout in layouts]
-        layouts = vision.run_batch(layouts)
-        for layout in layouts:
-            layout = tables.run(layout)
-            if output_dir is not None:
-                write_markdown(layout, output_dir)
-                draw_layout(layout, output_dir)
-            yield layout
+    with make_pool(workers, threshold, table_rows) as pool:
+        # pool.map yields results in input order, so the output order matches the serial run.
+        for layouts in pool.map(task, pdfs):
+            yield from layouts
 
 
 # One outline colour per layout class, so regions of the same kind match.
@@ -661,6 +745,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="pages per layout-detection batch (default: %(default)s)",
     )
     parser.add_argument(
+        "-w",
+        "--workers",
+        type=int,
+        default=1,
+        help="PDFs processed in parallel, each worker loads its own models; "
+        "1 runs serially (default: %(default)s)",
+    )
+    parser.add_argument(
         "--test",
         action="store_true",
         help=f"test run: only the first {TEST_PAGES} pages of the file given with -f",
@@ -672,6 +764,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error(f"--scale must be at least {MIN_RENDER_SCALE:.2f} ({MIN_DPI} dpi)")
     if args.batch_size < 1:
         parser.error("--batch-size must be at least 1")
+    if args.workers < 1:
+        parser.error("--workers must be at least 1")
     return args
 
 
@@ -712,8 +806,9 @@ def main(argv: list[str] | None = None) -> int:
         table_rows=args.table_rows,
         max_pages=max_pages,
         batch_size=args.batch_size,
+        workers=args.workers,
     )
-    total = count_pages(pdfs) if max_pages is None else min(count_pages(pdfs), max_pages)
+    total =count_pages(pdfs) if max_pages is None else min(count_pages(pdfs), max_pages)
     with tqdm(total=total, desc="Pages", unit="page", file=sys.stdout) as progress:
         for result in results:
             progress.update(1)
