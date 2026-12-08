@@ -15,7 +15,7 @@ from collections import deque
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.parse import unquote, urldefrag, urljoin, urlparse
+from urllib.parse import quote, unquote, urldefrag, urljoin, urlparse, urlsplit, urlunsplit
 from urllib.request import Request, urlopen
 
 BROWSER_HEADERS = {
@@ -52,10 +52,39 @@ class LinkParser(HTMLParser):
                 self.links.add(value.strip())
 
 
+_INVALID_PCT_RE = re.compile(r"%(?![0-9A-Fa-f]{2})")
+
+
+def encode_url(url: str) -> str:
+    """Percent-encode non-ASCII and unsafe characters while preserving existing escapes."""
+    parts = urlsplit(url.strip())
+    netloc = parts.netloc
+    try:
+        netloc.encode("ascii")
+    except UnicodeEncodeError:
+        if "@" in netloc:
+            userinfo, hostport = netloc.rsplit("@", 1)
+            userinfo = quote(userinfo, safe=":%")
+        else:
+            userinfo, hostport = "", netloc
+        if ":" in hostport and not hostport.endswith("]"):
+            host, port = hostport.rsplit(":", 1)
+            hostport = f"{host.encode('idna').decode('ascii')}:{port}"
+        else:
+            hostport = hostport.encode("idna").decode("ascii")
+        netloc = f"{userinfo}@{hostport}" if userinfo else hostport
+
+    path = quote(_INVALID_PCT_RE.sub("%25", parts.path), safe="/:@&=+$,;~!'()*[]%")
+    query = quote(_INVALID_PCT_RE.sub("%25", parts.query), safe="/:@&=+$,;~!'()*%?[]")
+    fragment = quote(_INVALID_PCT_RE.sub("%25", parts.fragment), safe="/:@&=+$,;~!'()*%?[]")
+    return urlunsplit((parts.scheme, netloc, path, query, fragment))
+
+
 def fetch(url: str, timeout: int, referer: str | None = None) -> tuple[bytes, str]:
+    url = encode_url(url)
     headers = dict(BROWSER_HEADERS)
     if referer:
-        headers["Referer"] = referer
+        headers["Referer"] = encode_url(referer)
         headers["Sec-Fetch-Site"] = "same-origin"
     req = Request(url, headers=headers)
     with urlopen(req, timeout=timeout) as resp:
@@ -84,6 +113,7 @@ def filename_for(url: str, taken: set[str]) -> str:
 def crawl(start: str, depth: int, max_pages: int, delay: float, timeout: int,
           same_domain_pdfs: bool) -> set[str]:
     """Breadth-first crawl of same-site HTML pages; returns discovered PDF URLs."""
+    start = encode_url(start)
     root_host = urlparse(start).netloc.lower().removeprefix("www.")
     queue = deque([(start, 0)])
     seen = {start}
@@ -113,6 +143,7 @@ def crawl(start: str, depth: int, max_pages: int, delay: float, timeout: int,
             if raw.startswith(("mailto:", "tel:", "javascript:", "#")):
                 continue
             link, _ = urldefrag(urljoin(url, raw))
+            link = encode_url(link)
             if urlparse(link).scheme not in ("http", "https"):
                 continue
             if is_pdf_url(link):
@@ -141,7 +172,7 @@ def download(urls: set[str], out_dir: Path, delay: float, timeout: int) -> None:
         if target.exists():
             # Same name may be a different file from another folder; disambiguate.
             if (out_dir / ".sources" / (base + ".url")).exists() and \
-                    (out_dir / ".sources" / (base + ".url")).read_text() == url:
+                    (out_dir / ".sources" / (base + ".url")).read_text(encoding="utf-8") == url:
                 skipped += 1
                 print(f"({i}/{len(urls)}) exists  {base}")
                 continue
@@ -163,7 +194,7 @@ def download(urls: set[str], out_dir: Path, delay: float, timeout: int) -> None:
         target.write_bytes(body)
         src = out_dir / ".sources"
         src.mkdir(exist_ok=True)
-        (src / (base + ".url")).write_text(url)
+        (src / (base + ".url")).write_text(url, encoding="utf-8")
         ok += 1
         print(f"({i}/{len(urls)}) saved   {base} ({len(body) / 1024:.0f} KB)")
         time.sleep(delay)
