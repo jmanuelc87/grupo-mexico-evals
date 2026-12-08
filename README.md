@@ -42,6 +42,10 @@ OPENAI_API_KEY=...        # required: embeddings, the OpenAI models, and the eva
 ANTHROPIC_API_KEY=...     # optional: claude models
 GOOGLE_API_KEY=...        # optional: gemini models
 RAG_MODEL=openai          # optional: default model for rag-agent
+CLAUDE_CODE_OAUTH_TOKEN=... # optional: Claude Agent SDK auth (used by the pipeline's picture/table descriptions)
+HF_TOKEN=...              # optional: Hugging Face token for downloading the layout model
+EVAL_JUDGE_INPUT_PRICE=   # optional: USD per 1M input tokens for the eval judge, used to compute cost
+EVAL_JUDGE_OUTPUT_PRICE=  # optional: USD per 1M output tokens for the eval judge; cost is unknown unless both prices are set
 ```
 
 ## 0. Download PDFs from a website
