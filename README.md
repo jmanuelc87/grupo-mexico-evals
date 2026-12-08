@@ -10,6 +10,7 @@ Document pipeline and RAG evaluation for the Grupo México reports (financial st
 
 ```
 src/grupo_mexico_evals/
+  download_pdfs.py  crawls a website and downloads the PDFs it links to
   pipeline.py    PDF -> pages -> layout detection -> OCR / vision -> markdown
   dataset.py     generates eval goldens from the processed documents (deepeval Synthesizer)
   agent.py       RAG agent: Chroma index, retrieval tool, model providers, CLI
@@ -42,6 +43,30 @@ ANTHROPIC_API_KEY=...     # optional: claude models
 GOOGLE_API_KEY=...        # optional: gemini models
 RAG_MODEL=openai          # optional: default model for rag-agent
 ```
+
+## 0. Download PDFs from a website
+
+```bash
+uv run python -m grupo_mexico_evals.download_pdfs <start-url> -o <output-dir>
+```
+
+The script crawls same-site HTML pages starting from `<start-url>`, collects every `.pdf` link, and saves the files into `<output-dir>` (required). It uses only the standard library.
+
+Options:
+
+- `-d`, `--depth` link depth to crawl (default 2)
+- `--max-pages` maximum HTML pages to visit (default 300)
+- `--delay` seconds between requests (default 0.5)
+- `--timeout` request timeout in seconds (default 30)
+- `--include-external` also download PDFs hosted on other domains
+
+Behavior:
+
+- Files that already exist in the output folder are skipped.
+- Responses that don't start with `%PDF` are rejected.
+- Each downloaded file's source URL is recorded in `<output-dir>/.sources/<file>.url`.
+
+Some sites block automated clients. If the crawl finds no PDFs and prints `403 Forbidden`, the site is refusing the script's request. Check the site's terms and `robots.txt` before working around any block.
 
 ## 1. Pipeline: PDFs to text
 
